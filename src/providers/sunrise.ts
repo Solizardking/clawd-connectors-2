@@ -10,6 +10,19 @@ import { BaseConnector } from './base.js';
 import type { ProviderConfig, ProviderStatus } from '../types.js';
 
 const SUNRISE_REST_BASE = 'https://sun.clawdcompute.us';
+// Match the upstream board's 45-second cache; do not pin market data forever.
+const SNAPSHOT_CACHE_MS = 45_000;
+const MAX_FUTURE_SKEW_MS = 30_000;
+const STATUS_MAX_AGE_SECONDS = 120;
+
+function snapshotAge(generatedAt: string): number {
+  const timestamp = Date.parse(generatedAt);
+  const now = Date.now();
+  if (!Number.isFinite(timestamp) || timestamp > now + MAX_FUTURE_SKEW_MS) {
+    throw new Error('sunrise: invalid snapshot timestamp');
+  }
+  return Math.max(0, Math.round((now - timestamp) / 1000));
+}
 
 export interface SunriseAsset {
   symbol: string;
@@ -34,39 +47,51 @@ export interface SunriseSnapshot {
 export class SunriseConnector extends BaseConnector {
   protected restBase = SUNRISE_REST_BASE;
   private cache: SunriseSnapshot | null = null;
+  private cachedAt = 0;
+  private pending: Promise<SunriseSnapshot> | null = null;
 
   constructor(config: Partial<ProviderConfig> = {}) {
     super({ name: 'sunrise', apiKey: '', ...config });
   }
 
-  /** Full snapshot (cached per instance; call refresh() to re-read). */
+  /** Full snapshot with bounded local caching. Set refresh=true to re-read. */
   async snapshot(refresh = false): Promise<SunriseSnapshot> {
-    if (this.cache && !refresh) {
-      return {
-        ...this.cache,
-        stalenessSeconds: Math.max(
-          0,
-          Math.round((Date.now() - Date.parse(this.cache.generatedAt)) / 1000),
-        ),
-      };
+    const now = Date.now();
+    if (this.cache && !refresh && now >= this.cachedAt && now - this.cachedAt < SNAPSHOT_CACHE_MS) {
+      return { ...this.cache, stalenessSeconds: snapshotAge(this.cache.generatedAt) };
     }
-    const raw = await this.restGet<{
-      ok: boolean;
-      generatedAt: string;
-      universe?: string;
-      assets: SunriseAsset[];
-    }>('/api/sunrise');
-    this.cache = {
-      ok: raw.ok,
-      generatedAt: raw.generatedAt,
-      universe: raw.universe,
-      assets: raw.assets ?? [],
-      stalenessSeconds: Math.max(
-        0,
-        Math.round((Date.now() - Date.parse(raw.generatedAt)) / 1000),
-      ),
+    if (this.pending) return this.pending;
+    // Fail closed: never serve an expired local cache after a failed refresh.
+    this.cache = null;
+    const request = this.fetchSnapshot();
+    this.pending = request;
+    try {
+      return await request;
+    } finally {
+      this.pending = null;
+    }
+  }
+
+  private async fetchSnapshot(): Promise<SunriseSnapshot> {
+    const raw = await this.restGet<unknown>('/api/sunrise', { 'Cache-Control': 'no-cache' });
+    if (!raw || typeof raw !== 'object') throw new Error('sunrise: invalid snapshot');
+    const value = raw as Partial<SunriseSnapshot>;
+    if (value.ok !== true || typeof value.generatedAt !== 'string' || !Array.isArray(value.assets)) {
+      throw new Error('sunrise: invalid or unsuccessful snapshot');
+    }
+    if (value.assets.some((asset) => !asset || typeof asset.symbol !== 'string' || !asset.symbol.trim())) {
+      throw new Error('sunrise: invalid asset symbol');
+    }
+    const snapshot: SunriseSnapshot = {
+      ok: true,
+      generatedAt: value.generatedAt,
+      universe: typeof value.universe === 'string' ? value.universe : undefined,
+      assets: value.assets,
+      stalenessSeconds: snapshotAge(value.generatedAt),
     };
-    return this.cache;
+    this.cache = snapshot;
+    this.cachedAt = Date.now();
+    return snapshot;
   }
 
   /** All Sunrise assets in the current snapshot. */
@@ -87,7 +112,12 @@ export class SunriseConnector extends BaseConnector {
       restBase: this.config.restBase ?? this.restBase,
     };
     try {
-      const snap = await this.snapshot();
+      const snap = await this.snapshot(true);
+      if (snap.stalenessSeconds > STATUS_MAX_AGE_SECONDS) {
+        base.error = `sunrise: stale snapshot (${snap.stalenessSeconds}s old)`;
+      } else if (snap.assets.length === 0) {
+        base.error = 'sunrise: empty asset universe';
+      }
       base.note = `snapshot ${snap.generatedAt} — ${snap.assets.length} assets, ${snap.stalenessSeconds}s old`;
     } catch (err) {
       base.error = (err as Error).message;
